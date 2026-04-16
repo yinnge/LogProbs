@@ -1,0 +1,103 @@
+version: '3.8'
+
+services:
+  # PostgreSQL 数据库（使用官方镜像）
+  postgres:
+    image: postgres:16-alpine
+    container_name: fingerprint-db
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-fingerprint_db}
+      POSTGRES_USER: ${POSTGRES_USER:-fingerprint_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fingerprint_pass}
+      TZ: Asia/Shanghai
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fingerprint_user -d fingerprint_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - fingerprint-network
+    restart: unless-stopped
+
+  # FastAPI 后端
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: fingerprint-backend
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-fingerprint_user}:${POSTGRES_PASSWORD:-fingerprint_pass}@postgres:5432/${POSTGRES_DB:-fingerprint_db}
+      API_HOST: 0.0.0.0
+      API_PORT: 8000
+      SECRET_KEY: ${SECRET_KEY:-dev-secret-key-change-in-production}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,http://localhost:3000,http://localhost:8080,http://10.1.1.106,http://10.1.1.106:8080}
+      TZ: Asia/Shanghai
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+      - ./References/test:/app/legacy  # 挂载现有代码以复用核心逻辑
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: >
+      sh -c "
+      echo '等待数据库就绪...' &&
+      sleep 5 &&
+      echo '运行数据库迁移...' &&
+      alembic upgrade head &&
+      echo '导入标准探针...' &&
+      python migrations/import_standard_probes.py &&
+      echo '迁移现有指纹数据（如果存在）...' &&
+      python migrations/migrate_from_json.py || true &&
+      echo '启动 FastAPI 服务器...' &&
+      uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+      "
+    networks:
+      - fingerprint-network
+    restart: unless-stopped
+
+  # React 前端
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-/api}
+    container_name: fingerprint-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    networks:
+      - fingerprint-network
+    restart: unless-stopped
+
+  # Nginx 反向代理
+  nginx:
+    build:
+      context: ./nginx
+      dockerfile: Dockerfile
+    container_name: fingerprint-nginx
+    ports:
+      - "8080:80"  # 改为 8080 端口，避免与主机的 Apache 冲突
+    depends_on:
+      - backend
+      - frontend
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - fingerprint-network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    driver: local
+
+networks:
+  fingerprint-network:
+    driver: bridge
